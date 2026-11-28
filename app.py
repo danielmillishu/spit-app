@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import html
 import json
 from typing import Any
@@ -18,6 +18,7 @@ ESTADOS_TICKET: list[str] = ["Abierto", "En proceso", "Resuelto"]
 PESTANAS_CLIENTE: list[str] = ["Asistente IA", "Nuevo Ticket", "Mis Tickets"]
 META_CONCORDANCIA_ML = 80.0
 META_AUTOSERVICIO = 30.0
+TZ_UTC_MENOS_5 = timezone(timedelta(hours=-5))
 
 COLORES_PRIORIDAD: dict[str, str] = {
     "Baja": "🟢",
@@ -38,16 +39,28 @@ st.set_page_config(
 # ---------------------------------------------------------------------------
 
 
-def _formatear_fecha(valor: Any) -> str:
-    """Formatea timestamps ISO provenientes de Supabase para visualización."""
+def _parsear_fecha_utc_menos_5(valor: Any) -> datetime | None:
+    """Convierte un timestamp ISO de Supabase a zona horaria UTC-5 (hora Perú)."""
     if not valor:
-        return "—"
-    texto = str(valor)
+        return None
+    texto = str(valor).strip()
     try:
         dt = datetime.fromisoformat(texto.replace("Z", "+00:00"))
-        return dt.strftime("%Y-%m-%d %H:%M")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TZ_UTC_MENOS_5)
     except ValueError:
-        return texto
+        return None
+
+
+def _formatear_fecha(valor: Any) -> str:
+    """Formatea timestamps ISO provenientes de Supabase en hora UTC-5."""
+    if not valor:
+        return "—"
+    dt = _parsear_fecha_utc_menos_5(valor)
+    if dt is None:
+        return str(valor)
+    return dt.strftime("%Y-%m-%d %H:%M")
 
 
 def _etiqueta_prioridad(prioridad: str | None) -> str:
@@ -225,51 +238,70 @@ def _render_tab_nuevo_ticket() -> None:
             use_container_width=True,
         )
 
-    if not enviado:
-        return
+    if enviado:
+        if not cliente.strip() or not empresa.strip() or not descripcion.strip():
+            st.warning(
+                "Por favor, complete el nombre del cliente, la empresa y la descripción de la incidencia."
+            )
+            return
 
-    if not cliente.strip() or not empresa.strip() or not descripcion.strip():
-        st.warning(
-            "Por favor, complete el nombre del cliente, la empresa y la descripción de la incidencia."
+        datos_ml: dict[str, Any] = {
+            "tipo_incidencia": tipo_incidencia,
+            "usuarios_afectados": int(usuarios_afectados),
+            "criticidad_sistema": criticidad_sistema,
+            "alcance_incidencia": alcance_incidencia,
+            "solucion_alternativa": solucion_alternativa,
+            "recurrencia": recurrencia,
+            "proceso_esencial_afectado": proceso_esencial_afectado,
+        }
+
+        try:
+            prioridad_sugerida, dict_probabilidades = predecir_prioridad(datos_ml)
+        except Exception as exc:
+            st.error(f"Error al ejecutar el modelo de Machine Learning: {exc}")
+            return
+
+        ticket_payload: dict[str, Any] = {
+            "cliente": cliente.strip(),
+            "empresa": empresa.strip(),
+            "descripcion": descripcion.strip(),
+            **datos_ml,
+            "prioridad_sugerida": prioridad_sugerida,
+            "probabilidades_ml": dict_probabilidades,
+            "estado": "Abierto",
+        }
+
+        ticket_id: Any = None
+        try:
+            ticket_creado = db.crear_ticket(ticket_payload)
+            ticket_id = ticket_creado.get("id")
+            st.session_state["mostrar_aviso_prefill"] = False
+            st.toast(f"Ticket #{ticket_id} registrado correctamente en Supabase.", icon="✅")
+        except Exception as exc:
+            st.error(f"No se pudo guardar el ticket en Supabase: {exc}")
+
+        st.session_state["ultimo_ticket_resultado"] = {
+            "prioridad_sugerida": prioridad_sugerida,
+            "dict_probabilidades": dict_probabilidades,
+            "ticket_id": ticket_id,
+        }
+
+    ultimo_resultado = st.session_state.get("ultimo_ticket_resultado")
+    if ultimo_resultado:
+        _mostrar_resultado_ml(
+            ultimo_resultado["prioridad_sugerida"],
+            ultimo_resultado["dict_probabilidades"],
+            ticket_id=ultimo_resultado.get("ticket_id"),
         )
-        return
-
-    datos_ml: dict[str, Any] = {
-        "tipo_incidencia": tipo_incidencia,
-        "usuarios_afectados": int(usuarios_afectados),
-        "criticidad_sistema": criticidad_sistema,
-        "alcance_incidencia": alcance_incidencia,
-        "solucion_alternativa": solucion_alternativa,
-        "recurrencia": recurrencia,
-        "proceso_esencial_afectado": proceso_esencial_afectado,
-    }
-
-    try:
-        prioridad_sugerida, dict_probabilidades = predecir_prioridad(datos_ml)
-    except Exception as exc:
-        st.error(f"Error al ejecutar el modelo de Machine Learning: {exc}")
-        return
-
-    ticket_payload: dict[str, Any] = {
-        "cliente": cliente.strip(),
-        "empresa": empresa.strip(),
-        "descripcion": descripcion.strip(),
-        **datos_ml,
-        "prioridad_sugerida": prioridad_sugerida,
-        "probabilidades_ml": dict_probabilidades,
-        "estado": "Abierto",
-    }
-
-    ticket_id: Any = None
-    try:
-        ticket_creado = db.crear_ticket(ticket_payload)
-        ticket_id = ticket_creado.get("id")
-        st.session_state["mostrar_aviso_prefill"] = False
-        st.toast(f"Ticket #{ticket_id} registrado correctamente en Supabase.", icon="✅")
-    except Exception as exc:
-        st.error(f"No se pudo guardar el ticket en Supabase: {exc}")
-
-    _mostrar_resultado_ml(prioridad_sugerida, dict_probabilidades, ticket_id=ticket_id)
+        if st.button(
+            "📋 Ir a Mis Tickets",
+            type="primary",
+            use_container_width=True,
+            key="btn_ir_mis_tickets_post_creacion",
+        ):
+            st.session_state.pop("ultimo_ticket_resultado", None)
+            st.session_state["cliente_tab_destino"] = "Mis Tickets"
+            st.rerun()
 
 
 MESES_ES: dict[int, str] = {
@@ -289,17 +321,15 @@ MESES_ES: dict[int, str] = {
 
 
 def _formatear_fecha_timeline(valor: Any) -> str:
-    """Formatea fechas en estilo legible para la línea de tiempo (ej. '26 noviembre • 12:15 pm')."""
+    """Formatea fechas en hora UTC-5 para la línea de tiempo (ej. '26 noviembre • 12:15 pm')."""
     if not valor:
         return "Fecha no registrada"
-    texto = str(valor)
-    try:
-        dt = datetime.fromisoformat(texto.replace("Z", "+00:00"))
-        mes = MESES_ES.get(dt.month, str(dt.month))
-        hora_12 = dt.strftime("%I:%M %p").lstrip("0").lower()
-        return f"{dt.day} {mes} • {hora_12}"
-    except ValueError:
-        return texto
+    dt = _parsear_fecha_utc_menos_5(valor)
+    if dt is None:
+        return str(valor)
+    mes = MESES_ES.get(dt.month, str(dt.month))
+    hora_12 = dt.strftime("%I:%M %p").lstrip("0").lower()
+    return f"{dt.day} {mes} • {hora_12}"
 
 
 def _render_timeline_ticket_horizontal(
