@@ -647,6 +647,17 @@ def _render_tab_asistente_ia() -> None:
     with st.container(border=True):
         st.markdown(resultado_actual["respuesta"])
 
+    fuera_de_dominio = bool(resultado_actual.get("fuera_de_dominio", False))
+    if fuera_de_dominio:
+        st.warning(
+            "**Uso adecuado del sistema:** El Asistente IA de SPIT está destinado "
+            "exclusivamente a consultas e incidencias de soporte técnico de TecnoSoporte S.A.C. "
+            "Por favor, utiliza esta herramienta únicamente para temas relacionados con el "
+            "servicio de soporte.",
+            icon="⚠️",
+        )
+        return
+
     guias_recuperadas = resultado_actual.get("guias_recuperadas") or []
     similitud_maxima = float(resultado_actual.get("similitud_maxima") or 0.0)
     modelo_usado = resultado_actual.get("modelo_usado") or rag_service.GEMINI_MODEL

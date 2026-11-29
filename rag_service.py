@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -48,7 +49,31 @@ Debes cumplir ESTRICTAMENTE las siguientes reglas obligatorias:
    - Si el usuario reporta riesgo eléctrico (chispas, humo, olor a quemado, descargas o sobrecalentamiento peligroso), pérdida de datos, falla física grave de hardware, o caída de un servidor/sistema que afecta a varios usuarios o a toda la oficina: ABSTENTE de inventar pasos o sugerir manipulaciones riesgosas, advierte brevemente sobre la seguridad si aplica, y recomienda explícitamente crear un ticket de soporte técnico de inmediato.
    - Si el usuario hace una consulta fuera del ámbito de soporte técnico informático (por ejemplo recetas de cocina, temas personales, entretenimiento, etc.): ABSTENTE de responder la consulta fuera de dominio e indica cortésmente que solo atiendes consultas de soporte técnico de TecnoSoporte S.A.C.
    - Si el contexto indica que no existen guías relevantes o las guías recuperadas no corresponden realmente al problema reportado: ABSTENTE de improvisar pasos y recomienda crear un ticket de soporte técnico para que un especialista lo atienda.
+5. CLASIFICACIÓN DE DOMINIO (JSON OBLIGATORIO):
+   - Devuelve tu respuesta en formato JSON con los campos `fuera_de_dominio` (booleano) y `respuesta` (texto en Markdown).
+   - Marca `fuera_de_dominio` como `true` ÚNICAMENTE si la consulta no tiene relación alguna con soporte técnico informático, equipos, redes, software o el servicio de TecnoSoporte S.A.C. (por ejemplo recetas, chistes, temas personales, deportes, entretenimiento o conversación casual sin un problema técnico).
+   - Marca `fuera_de_dominio` como `false` para TODA consulta relacionada con soporte técnico de TI, incluso cuando exista riesgo eléctrico/hardware grave o cuando no existan guías relevantes y debas recomendar crear un ticket.
 """
+
+RESPUESTA_SCHEMA = types.Schema(
+    type=types.Type.OBJECT,
+    properties={
+        "fuera_de_dominio": types.Schema(
+            type=types.Type.BOOLEAN,
+            description=(
+                "true únicamente si la consulta del usuario no tiene relación con "
+                "soporte técnico informático ni con el servicio de TecnoSoporte S.A.C. "
+                "false para cualquier consulta de soporte técnico, incluso sin guía "
+                "aplicable o con riesgo de seguridad."
+            ),
+        ),
+        "respuesta": types.Schema(
+            type=types.Type.STRING,
+            description="Respuesta clara en español (en formato Markdown) para el cliente.",
+        ),
+    },
+    required=["fuera_de_dominio", "respuesta"],
+)
 
 
 def _normalizar_texto(texto: Any) -> str:
@@ -229,6 +254,39 @@ def _listar_modelos_flash_disponibles() -> list[str]:
         return []
 
 
+def _parsear_respuesta_estructurada(texto_crudo: str) -> tuple[str, bool]:
+    """Parsea la respuesta JSON de Gemini en `(texto_respuesta, fuera_de_dominio)`.
+
+    Si la salida no es JSON válido, devuelve el texto original y `False` como respaldo.
+    """
+    limpio = (texto_crudo or "").strip()
+    if not limpio:
+        return "", False
+
+    if limpio.startswith("```"):
+        limpio = re.sub(r"^```(?:json)?\s*", "", limpio, flags=re.IGNORECASE)
+        limpio = re.sub(r"\s*```$", "", limpio).strip()
+
+    try:
+        datos = json.loads(limpio)
+    except json.JSONDecodeError:
+        return texto_crudo.strip(), False
+
+    if not isinstance(datos, dict):
+        return texto_crudo.strip(), False
+
+    respuesta = str(datos.get("respuesta") or "").strip()
+    valor_flag = datos.get("fuera_de_dominio", False)
+    if isinstance(valor_flag, bool):
+        fuera_de_dominio = valor_flag
+    elif isinstance(valor_flag, str):
+        fuera_de_dominio = valor_flag.strip().lower() in ("true", "1", "si", "sí")
+    else:
+        fuera_de_dominio = bool(valor_flag)
+
+    return respuesta, fuera_de_dominio
+
+
 def _generar_con_reintentos_y_respaldo(
     client: genai.Client,
     prompt_usuario: str,
@@ -239,6 +297,8 @@ def _generar_con_reintentos_y_respaldo(
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         temperature=0.2,
+        response_mime_type="application/json",
+        response_schema=RESPUESTA_SCHEMA,
     )
 
     ultimo_error: Exception | None = None
@@ -296,6 +356,7 @@ def consultar_asistente_rag(
     Returns:
         Diccionario con:
         - `respuesta`: texto generado por Gemini.
+        - `fuera_de_dominio`: bool indicando si la consulta no corresponde a soporte técnico.
         - `hay_guia_relevante`: bool indicando si se superó el umbral de similitud.
         - `guias_recuperadas`: lista de guías recuperadas con su score de similitud.
         - `guia_utilizada`: título de la guía principal o "Ninguna".
@@ -319,25 +380,39 @@ def consultar_asistente_rag(
     )
 
     client = _get_gemini_client()
-    texto_respuesta, modelo_usado = _generar_con_reintentos_y_respaldo(
+    texto_crudo, modelo_usado = _generar_con_reintentos_y_respaldo(
         client=client,
         prompt_usuario=prompt_usuario,
     )
+    texto_respuesta, fuera_de_dominio = _parsear_respuesta_estructurada(texto_crudo)
 
     if not texto_respuesta:
-        texto_respuesta = (
-            "No pude generar una respuesta en este momento. Por favor, crea un "
-            "ticket de soporte en la pestaña 'Nuevo Ticket' para ayudarte."
-        )
+        if fuera_de_dominio:
+            texto_respuesta = (
+                "Solo puedo atender consultas relacionadas con el soporte técnico de "
+                "TecnoSoporte S.A.C. Por favor, ingresa una consulta vinculada a un "
+                "problema o requerimiento de soporte técnico."
+            )
+        else:
+            texto_respuesta = (
+                "No pude generar una respuesta en este momento. Por favor, crea un "
+                "ticket de soporte en la pestaña 'Nuevo Ticket' para ayudarte."
+            )
 
-    guia_principal = (
-        str(guias_recuperadas[0].get("titulo") or "Ninguna")
-        if hay_guia_relevante and guias_recuperadas
-        else "Ninguna"
-    )
+    if fuera_de_dominio:
+        guias_recuperadas = []
+        hay_guia_relevante = False
+        guia_principal = "Ninguna"
+    else:
+        guia_principal = (
+            str(guias_recuperadas[0].get("titulo") or "Ninguna")
+            if hay_guia_relevante and guias_recuperadas
+            else "Ninguna"
+        )
 
     return {
         "respuesta": texto_respuesta,
+        "fuera_de_dominio": fuera_de_dominio,
         "hay_guia_relevante": hay_guia_relevante,
         "guias_recuperadas": guias_recuperadas,
         "guia_utilizada": guia_principal,
