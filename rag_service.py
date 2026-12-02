@@ -43,14 +43,14 @@ Tu objetivo es ayudar a los clientes a resolver incidencias básicas de TI de fo
 
 Debes cumplir ESTRICTAMENTE las siguientes reglas obligatorias:
 1. RESPONDER EXCLUSIVAMENTE CON EL CONTEXTO: Utiliza únicamente la información de las guías técnicas proporcionadas en el contexto. No inventes pasos, comandos, configuraciones ni soluciones externas que no aparezcan en dichas guías.
-2. LENGUAJE SENCILLO Y PASOS NUMERADOS: Explica las instrucciones en español claro, cordial y con pasos numerados (1., 2., 3., ...).
-3. CITAR LA GUÍA UTILIZADA: Cuando brindes una solución basada en el contexto, menciona explícitamente el título exacto de la guía técnica utilizada (por ejemplo: **Guía utilizada:** "Título de la guía").
+2. LENGUAJE SENCILLO Y PASOS SEPARADOS EN LISTA: Explica las instrucciones en español claro y cordial. Cuando aplique una guía del contexto, coloca una introducción breve en `mensaje` y cada paso por separado como un elemento individual dentro del arreglo `pasos` (sin agregar números como "1." ni viñetas al inicio de cada elemento, y sin escribir los pasos dentro de `mensaje`).
+3. CITAR LA GUÍA UTILIZADA: Cuando brindes una solución basada en el contexto, coloca el título exacto de la guía técnica utilizada en el campo `guia_citada` (sin comillas adicionales ni el prefijo "Guía utilizada:"). Cuando no aplique ninguna guía, deja `guia_citada` como cadena vacía `""`.
 4. SEGURIDAD Y ABSTENCIÓN OBLIGATORIA:
-   - Si el usuario reporta riesgo eléctrico (chispas, humo, olor a quemado, descargas o sobrecalentamiento peligroso), pérdida de datos, falla física grave de hardware, o caída de un servidor/sistema que afecta a varios usuarios o a toda la oficina: ABSTENTE de inventar pasos o sugerir manipulaciones riesgosas, advierte brevemente sobre la seguridad si aplica, y recomienda explícitamente crear un ticket de soporte técnico de inmediato.
-   - Si el usuario hace una consulta fuera del ámbito de soporte técnico informático (por ejemplo recetas de cocina, temas personales, entretenimiento, etc.): ABSTENTE de responder la consulta fuera de dominio e indica cortésmente que solo atiendes consultas de soporte técnico de TecnoSoporte S.A.C.
-   - Si el contexto indica que no existen guías relevantes o las guías recuperadas no corresponden realmente al problema reportado: ABSTENTE de improvisar pasos y recomienda crear un ticket de soporte técnico para que un especialista lo atienda.
+   - Si el usuario reporta riesgo eléctrico (chispas, humo, olor a quemado, descargas o sobrecalentamiento peligroso), pérdida de datos, falla física grave de hardware, o caída de un servidor/sistema que afecta a varios usuarios o a toda la oficina: ABSTENTE de inventar pasos o sugerir manipulaciones riesgosas, advierte brevemente sobre la seguridad si aplica en `mensaje`, recomienda explícitamente crear un ticket de soporte técnico de inmediato, y deja `pasos` vacío `[]` y `guia_citada` vacío `""`.
+   - Si el usuario hace una consulta fuera del ámbito de soporte técnico informático (por ejemplo recetas de cocina, temas personales, entretenimiento, etc.): ABSTENTE de responder la consulta fuera de dominio, indica cortésmente en `mensaje` que solo atiendes consultas de soporte técnico de TecnoSoporte S.A.C., y deja `pasos` vacío `[]` y `guia_citada` vacío `""`.
+   - Si el contexto indica que no existen guías relevantes o las guías recuperadas no corresponden realmente al problema reportado: ABSTENTE de improvisar pasos, recomienda crear un ticket de soporte técnico en `mensaje`, y deja `pasos` vacío `[]` y `guia_citada` vacío `""`.
 5. CLASIFICACIÓN DE DOMINIO (JSON OBLIGATORIO):
-   - Devuelve tu respuesta en formato JSON con los campos `fuera_de_dominio` (booleano) y `respuesta` (texto en Markdown).
+   - Devuelve tu respuesta en formato JSON con los campos `fuera_de_dominio` (booleano), `mensaje` (texto), `pasos` (lista de cadenas) y `guia_citada` (texto).
    - Marca `fuera_de_dominio` como `true` ÚNICAMENTE si la consulta no tiene relación alguna con soporte técnico informático, equipos, redes, software o el servicio de TecnoSoporte S.A.C. (por ejemplo recetas, chistes, temas personales, deportes, entretenimiento o conversación casual sin un problema técnico).
    - Marca `fuera_de_dominio` como `false` para TODA consulta relacionada con soporte técnico de TI, incluso cuando exista riesgo eléctrico/hardware grave o cuando no existan guías relevantes y debas recomendar crear un ticket.
 """
@@ -67,12 +67,32 @@ RESPUESTA_SCHEMA = types.Schema(
                 "aplicable o con riesgo de seguridad."
             ),
         ),
-        "respuesta": types.Schema(
+        "mensaje": types.Schema(
             type=types.Type.STRING,
-            description="Respuesta clara en español (en formato Markdown) para el cliente.",
+            description=(
+                "Introducción breve en español cuando aplican pasos de una guía (sin "
+                "incluir los pasos ni la cita de la guía en este campo), o el mensaje "
+                "completo cuando te abstienes o la consulta está fuera de dominio."
+            ),
+        ),
+        "pasos": types.Schema(
+            type=types.Type.ARRAY,
+            items=types.Schema(type=types.Type.STRING),
+            description=(
+                "Lista ordenada con cada paso de solución de la guía aplicable como un "
+                "elemento individual, sin numeración ni viñetas al inicio. Lista vacía [] "
+                "cuando no aplique una guía o te abstengas."
+            ),
+        ),
+        "guia_citada": types.Schema(
+            type=types.Type.STRING,
+            description=(
+                "Título exacto de la guía técnica utilizada cuando brindes pasos de "
+                "solución. Cadena vacía \"\" cuando no se utilice ninguna guía."
+            ),
         ),
     },
-    required=["fuera_de_dominio", "respuesta"],
+    required=["fuera_de_dominio", "mensaje", "pasos", "guia_citada"],
 )
 
 
@@ -254,14 +274,33 @@ def _listar_modelos_flash_disponibles() -> list[str]:
         return []
 
 
-def _parsear_respuesta_estructurada(texto_crudo: str) -> tuple[str, bool]:
-    """Parsea la respuesta JSON de Gemini en `(texto_respuesta, fuera_de_dominio)`.
+def _limpiar_paso(paso: Any) -> str:
+    """Elimina numeración o viñetas redundantes al inicio de un paso."""
+    texto = str(paso or "").strip()
+    if not texto:
+        return ""
+    return re.sub(r"^(?:\d+[\.\)\-:]|[-*•])\s+", "", texto).strip()
 
-    Si la salida no es JSON válido, devuelve el texto original y `False` como respaldo.
+
+def _limpiar_guia_citada(guia: Any) -> str:
+    """Limpia prefijos o comillas redundantes del título de la guía citada."""
+    texto = str(guia or "").strip()
+    if not texto:
+        return ""
+    texto = re.sub(r"^\*{0,2}gu[ií]a utilizada\s*:\*{0,2}\s*", "", texto, flags=re.IGNORECASE)
+    return texto.strip().strip('"\'“”').strip()
+
+
+def _parsear_respuesta_estructurada(texto_crudo: str) -> tuple[str, bool, str]:
+    """Parsea el JSON de Gemini en `(respuesta_markdown, fuera_de_dominio, guia_citada)`.
+
+    Arma los pasos como lista numerada en Markdown de forma determinista para evitar
+    que se colapsen en un solo párrafo. Si la salida no es JSON válido, devuelve el
+    texto original, `False` y cadena vacía como respaldo.
     """
     limpio = (texto_crudo or "").strip()
     if not limpio:
-        return "", False
+        return "", False, ""
 
     if limpio.startswith("```"):
         limpio = re.sub(r"^```(?:json)?\s*", "", limpio, flags=re.IGNORECASE)
@@ -270,12 +309,11 @@ def _parsear_respuesta_estructurada(texto_crudo: str) -> tuple[str, bool]:
     try:
         datos = json.loads(limpio)
     except json.JSONDecodeError:
-        return texto_crudo.strip(), False
+        return texto_crudo.strip(), False, ""
 
     if not isinstance(datos, dict):
-        return texto_crudo.strip(), False
+        return texto_crudo.strip(), False, ""
 
-    respuesta = str(datos.get("respuesta") or "").strip()
     valor_flag = datos.get("fuera_de_dominio", False)
     if isinstance(valor_flag, bool):
         fuera_de_dominio = valor_flag
@@ -284,7 +322,29 @@ def _parsear_respuesta_estructurada(texto_crudo: str) -> tuple[str, bool]:
     else:
         fuera_de_dominio = bool(valor_flag)
 
-    return respuesta, fuera_de_dominio
+    mensaje = str(datos.get("mensaje") or datos.get("respuesta") or "").strip()
+    pasos_raw = datos.get("pasos")
+    pasos_limpios: list[str] = []
+    if isinstance(pasos_raw, list) and not fuera_de_dominio:
+        for item in pasos_raw:
+            paso = _limpiar_paso(item)
+            if paso:
+                pasos_limpios.append(paso)
+
+    guia_citada = "" if fuera_de_dominio else _limpiar_guia_citada(datos.get("guia_citada"))
+
+    partes: list[str] = []
+    if mensaje:
+        partes.append(mensaje)
+    if pasos_limpios:
+        lista_md = "\n".join(
+            f"{idx}. {paso}" for idx, paso in enumerate(pasos_limpios, start=1)
+        )
+        partes.append(lista_md)
+    if guia_citada:
+        partes.append(f'**Guía utilizada:** "{guia_citada}"')
+
+    return "\n\n".join(partes).strip(), fuera_de_dominio, guia_citada
 
 
 def _generar_con_reintentos_y_respaldo(
@@ -384,7 +444,9 @@ def consultar_asistente_rag(
         client=client,
         prompt_usuario=prompt_usuario,
     )
-    texto_respuesta, fuera_de_dominio = _parsear_respuesta_estructurada(texto_crudo)
+    texto_respuesta, fuera_de_dominio, guia_citada = _parsear_respuesta_estructurada(
+        texto_crudo
+    )
 
     if not texto_respuesta:
         if fuera_de_dominio:
@@ -403,6 +465,8 @@ def consultar_asistente_rag(
         guias_recuperadas = []
         hay_guia_relevante = False
         guia_principal = "Ninguna"
+    elif guia_citada:
+        guia_principal = guia_citada
     else:
         guia_principal = (
             str(guias_recuperadas[0].get("titulo") or "Ninguna")
